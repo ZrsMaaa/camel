@@ -373,8 +373,9 @@ class Workforce(BaseNode):
         self._assignees: Dict[str, str] = {}
         self._in_flight_tasks: int = 0
 
-        # Pipeline building state
+        # Pipeline state
         self._pipeline_builder: Optional[PipelineTaskBuilder] = None
+        self._pipeline_task_ids: Set[str] = set()
         # Dictionary to track task start times
         self._task_start_times: Dict[str, float] = {}
         # Human intervention support
@@ -2368,7 +2369,6 @@ class Workforce(BaseNode):
                 self._pending_tasks = deque(tasks_list)
 
             logger.info(f"New subtask added to pending queue: {new_task.id}")
-            return new_task
         else:
             # Add as main task that needs decomposition
             # Use additional_info to mark this task needs decomposition
@@ -2391,7 +2391,10 @@ class Workforce(BaseNode):
 
             self._pending_tasks.append(new_task)
             logger.info(f"New main task added to pending queue: {new_task.id}")
-            return new_task
+
+        if self._running and self.mode == WorkforceMode.PIPELINE:
+            self._expect_pipeline_results({new_task.id})
+        return new_task
 
     def add_main_task(
         self,
@@ -2464,6 +2467,7 @@ class Workforce(BaseNode):
             if task.id == task_id:
                 pending_tasks_list.pop(i)
                 self._pending_tasks = deque(pending_tasks_list)
+                self._pipeline_task_ids.discard(task_id)
                 logger.info(f"Task {task_id} removed from pending queue.")
                 return True
 
@@ -2711,6 +2715,13 @@ class Workforce(BaseNode):
 
             return task
 
+    def _expect_pipeline_results(self, task_ids: Set[str]) -> None:
+        self._pipeline_task_ids.update(task_ids)
+        # Rescheduled IDs need fresh results. Keep completed prerequisites.
+        self._completed_tasks = [
+            task for task in self._completed_tasks if task.id not in task_ids
+        ]
+
     async def _process_task_with_pipeline(self, task: Task) -> Task:
         """Process task using predefined pipeline tasks."""
         if not self._pending_tasks:
@@ -2718,7 +2729,6 @@ class Workforce(BaseNode):
                 "No pipeline tasks defined. Use set_pipeline_tasks() first."
             )
 
-        # Don't reset here - keep the predefined tasks
         self._task = task
 
         # Log main task creation event through callbacks
@@ -2733,6 +2743,9 @@ class Workforce(BaseNode):
         for cb in self._callbacks:
             cb.log_task_created(task_created_event)
 
+        # Dispatch consumes the queue, so track the editable plan separately.
+        self._pipeline_task_ids.clear()
+        self._expect_pipeline_results({t.id for t in self._pending_tasks})
         task.state = TaskState.FAILED
         self.set_channel(TaskChannel())
         await self.start()
@@ -2768,8 +2781,7 @@ class Workforce(BaseNode):
 
         INTENT: This method determines the FINAL STATE of the entire
         pipeline but does NOT affect task execution flow. It's called
-        AFTER all tasks have finished to decide whether the overall
-        pipeline succeeded or failed.
+        after execution stops, including when a worker times out.
 
         WHY THIS DESIGN:
         - In PIPELINE mode, we want failed tasks to pass their error info
@@ -2784,8 +2796,8 @@ class Workforce(BaseNode):
           upstream tasks fail.
 
         FINAL STATUS (this method):
-        - Runs AFTER all tasks have been processed to decide whether the
-          overall pipeline should be marked as DONE or FAILED.
+        - Runs after execution stops to decide whether the overall
+          pipeline should be marked as DONE or FAILED.
 
         Returns:
             bool: True if all tasks completed successfully (DONE state),
@@ -2807,9 +2819,11 @@ class Workforce(BaseNode):
         if self._pending_tasks:
             return False
 
-        # Check 2: No completed tasks = empty pipeline = failure
-        # Intent: Catch edge case of malformed or empty pipeline
-        if not self._completed_tasks:
+        # Shutdown can clear the queues while tasks still lack results.
+        completed_ids = {task.id for task in self._completed_tasks}
+        if not completed_ids or not self._pipeline_task_ids.issubset(
+            completed_ids
+        ):
             return False
 
         # Check 3: All tasks must be DONE for pipeline to be successful
@@ -3225,6 +3239,7 @@ class Workforce(BaseNode):
 
         # Reset pipeline building state
         self._pipeline_builder = None
+        self._pipeline_task_ids.clear()
 
         # Reset mode to initial value
         self.mode = self._initial_mode
