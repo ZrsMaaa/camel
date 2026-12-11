@@ -153,7 +153,7 @@ class TaskChannel:
             while True:
                 task_ids = self._task_by_publisher[publisher_id]
 
-                if task_ids:
+                while task_ids:
                     task_id = task_ids.popleft()
 
                     if task_id in self._task_dict:
