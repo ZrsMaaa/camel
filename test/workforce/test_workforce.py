@@ -33,6 +33,29 @@ from camel.tasks.task import Task, TaskState
 from camel.types import ModelPlatformType, ModelType
 
 
+@pytest.mark.asyncio
+async def test_publisher_skips_archived_returns_before_waiting():
+    channel = TaskChannel()
+    for task_id, publisher in [
+        ("archived", "p"),
+        ("next", "p"),
+        ("other", "q"),
+        ("last", "p"),
+    ]:
+        task = Task(content=task_id, id=task_id)
+        await channel.post_task(task, publisher, "worker")
+        await channel.get_assigned_task_by_assignee("worker")
+        await channel.return_task(task_id)
+    await channel.archive_task("archived")
+
+    for publisher, expected in [("p", "next"), ("p", "last"), ("q", "other")]:
+        result = await asyncio.wait_for(
+            channel.get_returned_task_by_publisher(publisher), timeout=1
+        )
+        assert result.id == expected
+    assert await channel.get_dependency_ids() == ["archived"]
+
+
 class TimeoutWorkforce(Workforce):
     r"""A test workforce class for testing timeout handling"""
 
