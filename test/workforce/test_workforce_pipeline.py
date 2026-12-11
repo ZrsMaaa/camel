@@ -306,6 +306,48 @@ def test_pipeline_timeout_preserves_returned_results(
     assert report.result == f"--- Task fast Result ---\n{tasks[0].result}"
 
 
+@pytest.mark.parametrize("replace_with_slow_task", [False, True])
+def test_pipeline_removes_pending_task_during_execution(
+    monkeypatch, mock_model, replace_with_slow_task
+):
+    first = Task(id="first", content="Prepare the report")
+    follow_up = Task(
+        id="follow_up", content="Send a copy", dependencies=[first]
+    )
+    worker = SuccessfulWorker("Report writer")
+    sender = SuccessfulWorker("Sender")
+    workforce = _assigned_pipeline(
+        monkeypatch, mock_model, {"first": worker, "follow_up": sender}
+    )
+    process_task = worker._process_task
+    started = []
+
+    async def cancel_follow_up(task, dependencies, stream_callback=None):
+        assert workforce.remove_task(follow_up.id)
+        if replace_with_slow_task:
+            workforce.add_subtask("Send a revised copy", task_id=follow_up.id)
+        return await process_task(task, dependencies, stream_callback)
+
+    async def withhold_result(task, dependencies, stream_callback=None):
+        started.append(task.content)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(worker, "_process_task", cancel_follow_up)
+    monkeypatch.setattr(sender, "_process_task", withhold_result)
+    workforce.set_pipeline_tasks([first, follow_up])
+
+    report = workforce.process_task(Task(content="Run the pipeline"))
+
+    assert [task.id for task in workforce.get_completed_tasks()] == ["first"]
+    assert report.result == f"--- Task first Result ---\n{first.result}"
+    if replace_with_slow_task:
+        assert started == ["Send a revised copy"]
+        assert report.state == TaskState.FAILED
+    else:
+        assert started == []
+        assert report.state == TaskState.DONE
+
+
 def test_pipeline_preserves_completed_prerequisite(monkeypatch, mock_model):
     workforce = _assigned_pipeline(
         monkeypatch, mock_model, {"next": SuccessfulWorker("Next worker")}
@@ -472,7 +514,7 @@ def test_all_pipeline_tasks_successful_with_failures():
     workforce._pending_tasks.clear()
 
     # Should return False because task2 failed
-    result = workforce._all_pipeline_tasks_successful({"1", "2", "3"})
+    result = workforce._all_pipeline_tasks_successful()
 
     assert (
         result is False
@@ -496,7 +538,7 @@ def test_all_pipeline_tasks_successful_all_done():
     workforce._pending_tasks.clear()
 
     # Should return True because all tasks succeeded
-    result = workforce._all_pipeline_tasks_successful({"1", "2", "3"})
+    result = workforce._all_pipeline_tasks_successful()
 
     assert (
         result is True
@@ -516,7 +558,7 @@ def test_all_pipeline_tasks_successful_with_pending():
     workforce._pending_tasks.append(task2)
 
     # Should return False because there are pending tasks
-    result = workforce._all_pipeline_tasks_successful({"1", "2"})
+    result = workforce._all_pipeline_tasks_successful()
 
     assert (
         result is False
