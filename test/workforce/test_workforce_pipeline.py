@@ -472,7 +472,7 @@ def test_all_pipeline_tasks_successful_with_failures():
     workforce._pending_tasks.clear()
 
     # Should return False because task2 failed
-    result = workforce._all_pipeline_tasks_successful()
+    result = workforce._all_pipeline_tasks_successful({"1", "2", "3"})
 
     assert (
         result is False
@@ -496,7 +496,7 @@ def test_all_pipeline_tasks_successful_all_done():
     workforce._pending_tasks.clear()
 
     # Should return True because all tasks succeeded
-    result = workforce._all_pipeline_tasks_successful()
+    result = workforce._all_pipeline_tasks_successful({"1", "2", "3"})
 
     assert (
         result is True
@@ -516,7 +516,7 @@ def test_all_pipeline_tasks_successful_with_pending():
     workforce._pending_tasks.append(task2)
 
     # Should return False because there are pending tasks
-    result = workforce._all_pipeline_tasks_successful()
+    result = workforce._all_pipeline_tasks_successful({"1", "2"})
 
     assert (
         result is False

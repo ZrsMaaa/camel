@@ -2718,7 +2718,14 @@ class Workforce(BaseNode):
                 "No pipeline tasks defined. Use set_pipeline_tasks() first."
             )
 
-        # Don't reset here - keep the predefined tasks
+        # Capture the plan before dispatch removes tasks from the queue.
+        expected_task_ids = {pending.id for pending in self._pending_tasks}
+        # Rescheduled IDs need fresh results. Keep completed prerequisites.
+        self._completed_tasks = [
+            completed
+            for completed in self._completed_tasks
+            if completed.id not in expected_task_ids
+        ]
         self._task = task
 
         # Log main task creation event through callbacks
@@ -2741,7 +2748,7 @@ class Workforce(BaseNode):
         task.result = self._collect_pipeline_results()
         task.state = (
             TaskState.DONE
-            if self._all_pipeline_tasks_successful()
+            if self._all_pipeline_tasks_successful(expected_task_ids)
             else TaskState.FAILED
         )
 
@@ -2763,13 +2770,14 @@ class Workforce(BaseNode):
                 results.append(f"--- Task {task.id} Result ---\n{task.result}")
         return "\n\n".join(results) if results else "Pipeline completed"
 
-    def _all_pipeline_tasks_successful(self) -> bool:
+    def _all_pipeline_tasks_successful(
+        self, expected_task_ids: Set[str]
+    ) -> bool:
         """Check if all pipeline tasks completed successfully.
 
         INTENT: This method determines the FINAL STATE of the entire
         pipeline but does NOT affect task execution flow. It's called
-        AFTER all tasks have finished to decide whether the overall
-        pipeline succeeded or failed.
+        after execution stops, including when a worker times out.
 
         WHY THIS DESIGN:
         - In PIPELINE mode, we want failed tasks to pass their error info
@@ -2784,8 +2792,8 @@ class Workforce(BaseNode):
           upstream tasks fail.
 
         FINAL STATUS (this method):
-        - Runs AFTER all tasks have been processed to decide whether the
-          overall pipeline should be marked as DONE or FAILED.
+        - Runs after execution stops to decide whether the overall
+          pipeline should be marked as DONE or FAILED.
 
         Returns:
             bool: True if all tasks completed successfully (DONE state),
@@ -2807,9 +2815,9 @@ class Workforce(BaseNode):
         if self._pending_tasks:
             return False
 
-        # Check 2: No completed tasks = empty pipeline = failure
-        # Intent: Catch edge case of malformed or empty pipeline
-        if not self._completed_tasks:
+        # Shutdown can clear the queues while tasks still lack results.
+        completed_ids = {task.id for task in self._completed_tasks}
+        if not expected_task_ids.issubset(completed_ids):
             return False
 
         # Check 3: All tasks must be DONE for pipeline to be successful
