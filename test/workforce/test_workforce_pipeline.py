@@ -12,6 +12,7 @@
 # limitations under the License.
 # ========= Copyright 2023-2026 @ CAMEL-AI.org. All Rights Reserved. =========
 
+import asyncio
 import os
 from typing import TYPE_CHECKING, Awaitable, Callable, List, Optional
 
@@ -22,6 +23,7 @@ from camel.messages.base import BaseMessage
 from camel.models import ModelFactory
 from camel.societies.workforce import Workforce
 from camel.societies.workforce.single_agent_worker import SingleAgentWorker
+from camel.societies.workforce.utils import TaskAssignment, TaskAssignResult
 from camel.societies.workforce.workforce import WorkforceMode
 from camel.tasks.task import Task, TaskState
 from camel.types import ModelPlatformType, ModelType
@@ -247,6 +249,88 @@ def test_pipeline_execution_structure():
 
     # Verify worker exists and can be assigned
     assert workforce._children[0].node_id is not None
+
+
+def _assigned_pipeline(monkeypatch, model, workers):
+    workforce = Workforce(
+        "Parallel pipeline",
+        children=list(workers.values()),
+        default_model=model,
+        failure_handling_config={"enabled_strategies": []},
+        task_timeout_seconds=1,
+    )
+    assignments = TaskAssignResult(
+        assignments=[
+            TaskAssignment(task_id=task_id, assignee_id=worker.node_id)
+            for task_id, worker in workers.items()
+        ]
+    )
+    monkeypatch.setattr(
+        workforce, "_call_coordinator_for_assignment", lambda _: assignments
+    )
+    return workforce
+
+
+@pytest.mark.parametrize("previous_results", [False, True])
+def test_pipeline_timeout_preserves_returned_results(
+    monkeypatch, mock_model, previous_results
+):
+    fast = SuccessfulWorker("Fast worker")
+    slow = SuccessfulWorker("Slow worker")
+    slow_started = asyncio.Event()
+
+    async def withhold_result(task, dependencies, stream_callback=None):
+        slow_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(slow, "_process_task", withhold_result)
+    workforce = _assigned_pipeline(
+        monkeypatch, mock_model, {"fast": fast, "slow": slow}
+    )
+    if previous_results:
+        workforce._completed_tasks.append(
+            Task(
+                content="Earlier run",
+                id="slow",
+                state=TaskState.DONE,
+                result="Result from the previous pipeline",
+            )
+        )
+    tasks = [Task(content=key, id=key) for key in ("fast", "slow")]
+    workforce.set_pipeline_tasks(tasks)
+
+    report = workforce.process_task(Task(content="Collect both results"))
+
+    assert slow_started.is_set()
+    assert report.state == TaskState.FAILED
+    assert report.result == f"--- Task fast Result ---\n{tasks[0].result}"
+
+
+def test_pipeline_preserves_completed_prerequisite(monkeypatch, mock_model):
+    workforce = _assigned_pipeline(
+        monkeypatch, mock_model, {"next": SuccessfulWorker("Next worker")}
+    )
+    prior = Task(
+        id="prior", content="Prior task", state=TaskState.DONE, result="Ready"
+    )
+    next_task = Task(id="next", content="Next task", dependencies=[prior])
+    workforce._completed_tasks.append(prior)
+    workforce.set_pipeline_tasks([next_task])
+
+    report = asyncio.run(
+        asyncio.wait_for(
+            workforce.process_task_async(Task(content="Use prior work")),
+            timeout=5,
+        )
+    )
+
+    assert report.state == TaskState.DONE
+    assert [t.id for t in workforce.get_completed_tasks()] == ["prior", "next"]
+    assert "[Dep prior: DONE]" in next_task.result
+    assert report.result == (
+        f"--- Task prior Result ---\nReady\n\n--- Task next Result ---\n"
+        f"{next_task.result}"
+    )
 
 
 @pytest.mark.asyncio
